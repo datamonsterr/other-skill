@@ -44,13 +44,13 @@
     "@types/bun": "latest"
   },
   "peerDependencies": {
-    "typescript": "^5"
+    "typescript": "^5.9.3"
   },
   "dependencies": {
-    "@ai-sdk/openai": "^4.0.71",
-    "ai": "^7.0.107",
+    "@ai-sdk/openai": "^4.0.130",
+    "ai": "^7.1.1",
     "yaml": "^2.9.1",
-    "zod": "^4.6.5"
+    "zod": "^4.6.7"
   },
   "engines": {
     "bun": ">=1.3.0"
