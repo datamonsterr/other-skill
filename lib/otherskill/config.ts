@@ -9,12 +9,61 @@ export const DEFAULT_BANK_PATH = "~/.local/share/otherskill/bank";
 export const defaultBankPath = (home: string) =>
   path.join(home, DEFAULT_BANK_PATH.slice(2));
 export const FREE_MODEL = "inception/mercury-decide:free";
+export const TYPESAFE_SYSTEMONE_URL = "https://api.typesafe.ai/v1/systemone";
+export const DEFAULT_TYPESAFE_MODEL = "jev-latest";
+export const DEFAULT_TYPESAFE_FALLBACK_MODEL = "jev-preview";
+export const CLOUDFLARE_AI_BASE_URL =
+  "https://api.cloudflare.com/client/v4/accounts";
+export const DEFAULT_CLOUDFLARE_MODEL = "@cf/cloudflare/clef-flash";
+
+export type ProviderType = "openrouter" | "typesafe" | "cloudflare";
+
+export interface ProviderTarget {
+  provider: ProviderType;
+  model: string;
+  accountId?: string;
+  endpoint?: string;
+}
+
 export function freeModel(model: string): string {
   if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+:free$/.test(model))
     throw new Error(
       "model must be a single explicit :free model; paid overrides and fallback chains are forbidden",
     );
   return model;
+}
+
+export function typesafeModel(model: string): string {
+  if (!/^jev-[a-z0-9._-]+$/i.test(model))
+    throw new Error(
+      "typesafe model must be a valid Jev model slug (e.g. jev-latest or jev-preview)",
+    );
+  return model;
+}
+
+export function cloudflareModel(model: string): string {
+  const normalized = model.trim();
+  if (
+    normalized !== "@cf/cloudflare/clef-flash" &&
+    normalized !== "@cf/cloudflare/clef" &&
+    normalized !== "clef-flash" &&
+    normalized !== "clef"
+  )
+    throw new Error(
+      "cloudflare model must be a supported Workers AI decision model (@cf/cloudflare/clef-flash or @cf/cloudflare/clef)",
+    );
+  return normalized.startsWith("@cf/cloudflare/")
+    ? normalized
+    : `@cf/cloudflare/${normalized}`;
+}
+
+export function validateModelForProvider(
+  provider: ProviderType,
+  model: string,
+): string {
+  if (provider === "typesafe") return typesafeModel(model);
+  if (provider === "cloudflare") return cloudflareModel(model);
+  return freeModel(model);
 }
 export const starterCategories = [
   {
@@ -44,6 +93,18 @@ export const starterCategories = [
 ];
 const id = z.string().regex(/^[a-z0-9][a-z0-9_-]*(\/[a-z0-9][a-z0-9_-]*)*$/);
 const agentId = z.enum(["claude", "codex", "antigravity", "opencode"]);
+const providerTypeSchema = z.enum(["openrouter", "typesafe", "cloudflare"]);
+const cloudflareAccountIdSchema = z
+  .string()
+  .regex(/^[a-f0-9]{32}$/i, "invalid Cloudflare account ID");
+const providerTargetSchema = z
+  .object({
+    provider: providerTypeSchema,
+    model: z.string().min(1),
+    accountId: cloudflareAccountIdSchema.optional(),
+    endpoint: z.string().url().optional(),
+  })
+  .strict();
 const hookParams = z
   .object({
     maxSkills: z.number().int().min(1).max(1000).optional(),
@@ -53,12 +114,13 @@ const hookParams = z
     model: z
       .string()
       .refine((value) => {
-        try {
-          freeModel(value);
-          return true;
-        } catch {
-          return false;
+        for (const p of ["openrouter", "typesafe", "cloudflare"] as const) {
+          try {
+            validateModelForProvider(p, value);
+            return true;
+          } catch {}
         }
+        return false;
       })
       .optional(),
   })
@@ -74,7 +136,10 @@ const schema = z
         "bank path traversal is forbidden",
       )
       .default(DEFAULT_BANK_PATH),
+    provider: providerTypeSchema.optional(),
     model: z.string().default(FREE_MODEL),
+    cloudflareAccountId: cloudflareAccountIdSchema.optional(),
+    fallback: z.array(providerTargetSchema).max(5).optional(),
     scope: z.enum(["global", "project"]).default("global"),
     agent: agentId.optional(),
     agents: z
@@ -154,7 +219,12 @@ export function withRoutingOverrides(
     ...(categories !== undefined ? { enabledCategories: categories } : {}),
     limits: { ...config.limits, ...limits },
   });
-  freeModel(parsed.model);
+  validateModelForProvider(parsed.provider ?? "openrouter", parsed.model);
+  if (parsed.fallback) {
+    for (const target of parsed.fallback) {
+      validateModelForProvider(target.provider, target.model);
+    }
+  }
   if (
     parsed.enabledCategories &&
     (new Set(parsed.enabledCategories).size !==
@@ -349,7 +419,12 @@ function readConfigFile(
     throw new Error(
       "enabledCategories must reference unique configured category IDs",
     );
-  freeModel(config.model);
+  validateModelForProvider(config.provider ?? "openrouter", config.model);
+  if (config.fallback) {
+    for (const target of config.fallback) {
+      validateModelForProvider(target.provider, target.model);
+    }
+  }
   if (
     new Set(config.categories.map((c) => c.id)).size !==
     config.categories.length
@@ -470,7 +545,15 @@ export function writeConfig(
   }
   const parsed = schema.safeParse(data);
   if (!parsed.success) throw new Error("invalid OtherSkill configuration");
-  freeModel(parsed.data.model);
+  validateModelForProvider(
+    parsed.data.provider ?? "openrouter",
+    parsed.data.model,
+  );
+  if (parsed.data.fallback) {
+    for (const target of parsed.data.fallback) {
+      validateModelForProvider(target.provider, target.model);
+    }
+  }
   if (
     new Set(parsed.data.categories.map((c) => c.id)).size !==
     parsed.data.categories.length

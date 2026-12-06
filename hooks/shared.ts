@@ -1,5 +1,5 @@
 import { loadConfig } from "../lib/otherskill/config";
-import { readKey } from "../lib/otherskill/credentials";
+import { readProviderCredentials } from "../lib/otherskill/credentials";
 import { route, Decisions, summary } from "../lib/otherskill/routing";
 import { formatSkillSummary, type SkillSelectionResult } from "../lib/model";
 import { hookInput } from "../lib/otherskill/hook";
@@ -45,7 +45,9 @@ export async function legacyContext(
     const result = await route(
       config,
       input.prompt,
-      new Decisions(config, { apiKey: readKey(config.home) }),
+      new Decisions(config, {
+        credentials: readProviderCredentials(config.home),
+      }),
     );
     for (const code of result.diagnostics)
       console.error(`[otherskill] ${code}`);

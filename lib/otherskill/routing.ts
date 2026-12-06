@@ -1,7 +1,19 @@
 import { z } from "zod";
-import { type Config, freeModel, routingView } from "./config";
+import {
+  type Config,
+  type ProviderTarget,
+  type ProviderType,
+  TYPESAFE_SYSTEMONE_URL,
+  CLOUDFLARE_AI_BASE_URL,
+  cloudflareModel,
+  validateModelForProvider,
+  routingView,
+} from "./config";
+import type { ProviderCredentials } from "./credentials";
 import { discoverBank, type BankSkill, readSkill } from "./bank";
+
 export const DECISIONS_URL = "https://openrouter.ai/api/alpha/decisions";
+
 export interface DecisionRequest {
   model: string;
   state: {
@@ -19,57 +31,215 @@ export interface DecisionRequest {
     };
   };
 }
+
 export class RoutingError extends Error {
   constructor(public readonly code: string) {
     super(code);
   }
 }
+
 const answerSchema = z.object({
   type: z.literal("choice"),
   choice: z.string(),
   probabilities: z.record(z.string(), z.number().finite().min(0).max(1)),
   confidence: z.number().finite().min(0).max(1),
 });
+
 export interface Choice {
   choice: string;
   probabilities: Record<string, number>;
   confidence: number;
 }
+
+export interface DecisionsOptions {
+  apiKey?: string;
+  credentials?: ProviderCredentials;
+  fetchFn?: (url: string, init: RequestInit) => Promise<Response>;
+  typesafeEndpoint?: string;
+  cloudflareBaseUrl?: string;
+}
+
+function cloudflareShortModel(model: string): string {
+  const full = cloudflareModel(model);
+  return full.replace(/^@cf\/cloudflare\//, "");
+}
+
+function validateChoicePayload(parsed: unknown, criteria: string[]): Choice {
+  const result = z
+    .object({ answers: z.object({ selection: answerSchema }).strict() })
+    .safeParse(parsed);
+  if (!result.success) throw new RoutingError("invalid_decision_response");
+  const answer = result.data.answers.selection;
+  const keys = Object.keys(answer.probabilities);
+  if (
+    !criteria.includes(answer.choice) ||
+    keys.length !== criteria.length ||
+    keys.some((k) => !criteria.includes(k))
+  )
+    throw new RoutingError("invalid_decision_choices");
+  const sum = Object.values(answer.probabilities).reduce((a, b) => a + b, 0);
+  if (Math.abs(sum - 1) > 0.02)
+    throw new RoutingError("invalid_decision_distribution");
+  const winner = answer.probabilities[answer.choice] ?? -1;
+  if (Object.values(answer.probabilities).some((p) => p > winner + 0.0001))
+    throw new RoutingError("inconsistent_decision_choice");
+  return answer;
+}
+
 export class Decisions {
-  private readonly apiKey: string;
+  private readonly credentials: ProviderCredentials;
   private readonly fetchFn: (
     url: string,
     init: RequestInit,
   ) => Promise<Response>;
+  private readonly targets: ProviderTarget[];
+  private readonly typesafeEndpoint: string;
+  private readonly cloudflareBaseUrl: string;
+  private _lastTarget?: { provider: ProviderType; model: string };
+  private _failovers: string[] = [];
+
   constructor(
     private readonly config: Config,
-    options: {
-      apiKey?: string;
-      fetchFn?: (url: string, init: RequestInit) => Promise<Response>;
-    } = {},
+    options: DecisionsOptions = {},
   ) {
-    this.apiKey = options.apiKey ?? process.env.OPENROUTER_API_KEY ?? "";
+    const primaryProvider: ProviderType = config.provider ?? "openrouter";
+    validateModelForProvider(primaryProvider, config.model);
+    const fallbacks = config.fallback ?? [];
+    for (const target of fallbacks) {
+      validateModelForProvider(target.provider, target.model);
+    }
+
+    this.targets = [
+      {
+        provider: primaryProvider,
+        model:
+          primaryProvider === "cloudflare"
+            ? cloudflareModel(config.model)
+            : config.model,
+        accountId: config.cloudflareAccountId,
+      },
+      ...fallbacks.map((t) => ({
+        ...t,
+        model: t.provider === "cloudflare" ? cloudflareModel(t.model) : t.model,
+      })),
+    ];
+
+    this.credentials = {
+      openrouter:
+        options.credentials?.openrouter ??
+        (primaryProvider === "openrouter" ? options.apiKey : undefined) ??
+        process.env.OPENROUTER_API_KEY,
+      typesafe:
+        options.credentials?.typesafe ??
+        (primaryProvider === "typesafe" ? options.apiKey : undefined) ??
+        process.env.TYPESAFE_API_KEY,
+      cloudflare:
+        options.credentials?.cloudflare ??
+        (primaryProvider === "cloudflare" ? options.apiKey : undefined) ??
+        process.env.CLOUDFLARE_API_TOKEN ??
+        process.env.CF_API_TOKEN,
+    };
+
     this.fetchFn = options.fetchFn ?? fetch;
-    freeModel(config.model);
+    this.typesafeEndpoint =
+      options.typesafeEndpoint ??
+      process.env.TYPESAFE_SYSTEMONE_URL ??
+      TYPESAFE_SYSTEMONE_URL;
+    this.cloudflareBaseUrl =
+      options.cloudflareBaseUrl ?? CLOUDFLARE_AI_BASE_URL;
   }
-  async decide(
+
+  get lastTarget(): { provider: ProviderType; model: string } | undefined {
+    return this._lastTarget;
+  }
+
+  consumeFailovers(): string[] {
+    const items = [...new Set(this._failovers)];
+    this._failovers = [];
+    return items;
+  }
+
+  private resolveTargetRequest(
+    target: ProviderTarget,
     request: DecisionRequest,
-    limits = this.config.limits,
+  ): {
+    url: string;
+    headers: Record<string, string>;
+    body: string;
+    unwrapCloudflare: boolean;
+  } {
+    if (target.provider === "typesafe") {
+      const apiKey = this.credentials.typesafe;
+      if (!apiKey) throw new RoutingError("typesafe_credential_unavailable");
+      return {
+        url: target.endpoint ?? this.typesafeEndpoint,
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: target.model,
+          state: request.state,
+          questions: request.questions,
+        }),
+        unwrapCloudflare: false,
+      };
+    }
+
+    if (target.provider === "cloudflare") {
+      const token = this.credentials.cloudflare;
+      if (!token) throw new RoutingError("cloudflare_credential_unavailable");
+      const accountId =
+        target.accountId ??
+        this.config.cloudflareAccountId ??
+        process.env.CLOUDFLARE_ACCOUNT_ID;
+      if (!accountId)
+        throw new RoutingError("cloudflare_account_id_unavailable");
+      const fullModel = cloudflareModel(target.model);
+      const shortModel = cloudflareShortModel(fullModel);
+      return {
+        url:
+          target.endpoint ??
+          `${this.cloudflareBaseUrl}/${accountId}/ai/run/${fullModel}`,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: shortModel,
+          state: request.state,
+          questions: request.questions,
+        }),
+        unwrapCloudflare: true,
+      };
+    }
+
+    const apiKey = this.credentials.openrouter;
+    if (!apiKey) throw new RoutingError("openrouter_credential_unavailable");
+    return {
+      url: target.endpoint ?? DECISIONS_URL,
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+        "X-Title": "OtherSkill",
+      },
+      body: JSON.stringify({ ...request, model: target.model }),
+      unwrapCloudflare: false,
+    };
+  }
+
+  private async decideOnTarget(
+    target: ProviderTarget,
+    request: DecisionRequest,
+    criteria: string[],
+    limits: Config["limits"],
   ): Promise<Choice> {
-    freeModel(request.model);
-    if (request.model !== this.config.model)
-      throw new RoutingError("model_override_rejected");
-    const body = JSON.stringify(request);
-    const criteria = Object.keys(request.questions.selection.criteria);
-    if (
-      criteria.length - 1 > limits.maxCandidates ||
-      Buffer.byteLength(body) > limits.maxRequestBytes
-    )
-      throw new RoutingError(
-        "context_limit_exceeded_raise_limits_or_reorganize_category",
-      );
-    if (!this.apiKey)
-      throw new RoutingError("openrouter_credential_unavailable");
+    const { url, headers, body, unwrapCloudflare } = this.resolveTargetRequest(
+      target,
+      request,
+    );
+    const prefix = target.provider;
+
     for (let attempt = 0; attempt <= limits.retries; attempt++) {
       const controller = new AbortController();
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -77,18 +247,14 @@ export class Decisions {
       try {
         const deadline = new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
-            reject(new RoutingError("openrouter_network_or_timeout"));
+            reject(new RoutingError(`${prefix}_network_or_timeout`));
             controller.abort();
           }, limits.timeoutMs);
         });
         const operation = (async () => {
-          const response = await this.fetchFn(DECISIONS_URL, {
+          const response = await this.fetchFn(url, {
             method: "POST",
-            headers: {
-              Authorization: `Bearer ${this.apiKey}`,
-              "Content-Type": "application/json",
-              "X-Title": "OtherSkill",
-            },
+            headers,
             body,
             signal: controller.signal,
           });
@@ -102,7 +268,7 @@ export class Decisions {
           } catch {
             throw new RoutingError(
               controller.signal.aborted
-                ? "openrouter_network_or_timeout"
+                ? `${prefix}_network_or_timeout`
                 : "invalid_decision_json",
             );
           }
@@ -119,10 +285,11 @@ export class Decisions {
           await Bun.sleep(limits.retryDelayMs * 2 ** attempt);
           continue;
         }
-        throw new RoutingError("openrouter_network_or_timeout");
+        throw new RoutingError(`${prefix}_network_or_timeout`);
       } finally {
         if (timer !== undefined) clearTimeout(timer);
       }
+
       if (!completed.ok) {
         if (
           (completed.status === 429 || completed.status >= 500) &&
@@ -131,35 +298,74 @@ export class Decisions {
           await Bun.sleep(limits.retryDelayMs * 2 ** attempt);
           continue;
         }
-        throw new RoutingError(`openrouter_http_${completed.status}`);
+        throw new RoutingError(`${prefix}_http_${completed.status}`);
       }
-      const parsed = completed.data;
-      const result = z
-        .object({ answers: z.object({ selection: answerSchema }).strict() })
-        .safeParse(parsed);
-      if (!result.success) throw new RoutingError("invalid_decision_response");
-      const answer = result.data.answers.selection;
-      const keys = Object.keys(answer.probabilities);
-      if (
-        !criteria.includes(answer.choice) ||
-        keys.length !== criteria.length ||
-        keys.some((k) => !criteria.includes(k))
-      )
-        throw new RoutingError("invalid_decision_choices");
-      const sum = Object.values(answer.probabilities).reduce(
-        (a, b) => a + b,
-        0,
-      );
-      if (Math.abs(sum - 1) > 0.02)
-        throw new RoutingError("invalid_decision_distribution");
-      const winner = answer.probabilities[answer.choice] ?? -1;
-      if (Object.values(answer.probabilities).some((p) => p > winner + 0.0001))
-        throw new RoutingError("inconsistent_decision_choice");
-      return answer;
+
+      let payload = completed.data;
+      if (unwrapCloudflare) {
+        const envelope = z
+          .object({
+            success: z.boolean(),
+            result: z.unknown().optional(),
+          })
+          .safeParse(payload);
+        if (!envelope.success || !envelope.data.success) {
+          throw new RoutingError("cloudflare_decision_error");
+        }
+        payload = envelope.data.result;
+      }
+
+      return validateChoicePayload(payload, criteria);
     }
-    throw new RoutingError("openrouter_unavailable");
+
+    throw new RoutingError(`${prefix}_unavailable`);
+  }
+
+  async decide(
+    request: DecisionRequest,
+    limits = this.config.limits,
+  ): Promise<Choice> {
+    const primaryProvider: ProviderType = this.config.provider ?? "openrouter";
+    validateModelForProvider(primaryProvider, request.model);
+    if (request.model !== this.config.model)
+      throw new RoutingError("model_override_rejected");
+    const body = JSON.stringify(request);
+    const criteria = Object.keys(request.questions.selection.criteria);
+    if (
+      criteria.length - 1 > limits.maxCandidates ||
+      Buffer.byteLength(body) > limits.maxRequestBytes
+    )
+      throw new RoutingError(
+        "context_limit_exceeded_raise_limits_or_reorganize_category",
+      );
+
+    let lastError: unknown;
+    const primary = this.targets[0]!;
+    for (let i = 0; i < this.targets.length; i++) {
+      const target = this.targets[i]!;
+      try {
+        const choice = await this.decideOnTarget(
+          target,
+          request,
+          criteria,
+          limits,
+        );
+        this._lastTarget = { provider: target.provider, model: target.model };
+        if (i > 0) {
+          this._failovers.push(
+            `failover:${primary.provider}/${primary.model}->${target.provider}/${target.model}`,
+          );
+        }
+        return choice;
+      } catch (error) {
+        lastError = error;
+        if (i === this.targets.length - 1) throw error;
+      }
+    }
+    throw lastError ?? new RoutingError(`${primary.provider}_unavailable`);
   }
 }
+
 function selectedKeys(answer: Choice, threshold: number): string[] {
   if (answer.choice === "none") return [];
   return Object.entries(answer.probabilities)
@@ -167,6 +373,7 @@ function selectedKeys(answer: Choice, threshold: number): string[] {
     .sort((a, b) => b[1] - a[1])
     .map(([key]) => key);
 }
+
 export async function classify(
   config: Config,
   sourceDir: string,
@@ -204,6 +411,7 @@ export async function classify(
     throw new RoutingError("category_selection_limit_exceeded");
   return keys.map((key) => known[Number(key.slice(1))]!.id);
 }
+
 export interface Selected extends BankSkill {
   categories: string[];
   instances: string[];
@@ -211,18 +419,23 @@ export interface Selected extends BankSkill {
   probability: number;
   confidence: number;
 }
+
 export interface RouteResult {
   status: "ok" | "partial" | "failed";
   selected: Selected[];
   categories: string[];
   logicalCalls: number;
   diagnostics: string[];
+  provider?: ProviderType;
+  model?: string;
 }
+
 export function diagnostic(error: unknown): string {
   return error instanceof RoutingError
     ? error.code
     : "invalid_configuration_or_bank";
 }
+
 export async function route(
   config: Config,
   prompt: string,
@@ -263,6 +476,10 @@ export async function route(
       },
       config.limits,
     );
+    if (provider.lastTarget) {
+      result.provider = provider.lastTarget.provider;
+      result.model = provider.lastTarget.model;
+    }
     const keys = selectedKeys(answer, config.limits.categoryThreshold);
     if (keys.length > config.limits.maxCategories)
       throw new RoutingError("category_selection_limit_exceeded");
@@ -331,6 +548,10 @@ export async function route(
                 group.request,
                 config.limits,
               );
+              if (provider.lastTarget) {
+                result.provider = provider.lastTarget.provider;
+                result.model = provider.lastTarget.model;
+              }
               const selected = selectedKeys(
                 answer,
                 config.limits.skillThreshold,
@@ -373,6 +594,10 @@ export async function route(
         } else collected.set(skill.logicalId, skill);
       }
     }
+    const failovers = provider.consumeFailovers();
+    if (failovers.length) {
+      result.diagnostics.push(...failovers);
+    }
     const errors = responses.filter((r) => r.error).length;
     result.status =
       errors === 0 ? "ok" : errors === responses.length ? "failed" : "partial";
@@ -393,6 +618,7 @@ export async function route(
     };
   }
 }
+
 export function summary(result: RouteResult): string {
   if (!result.selected.length) return "";
   const lines = [
