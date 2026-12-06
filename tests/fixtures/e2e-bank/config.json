@@ -1,6 +1,6 @@
 {
   "bankPath": ".",
-  "model": "inception/mercury-decide:free",
+  "model": "antdigital/lingdt-decision-fast-1.0:free",
   "scope": "project",
   "categories": [
     {
