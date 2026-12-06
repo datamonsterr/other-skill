@@ -5,7 +5,7 @@ import { parseArgs } from "node:util";
 import {
   loadConfig,
   defaultBankPath,
-  freeModel,
+  validateModelForProvider,
   configData,
   configTarget,
   writeConfig,
@@ -17,9 +17,11 @@ import {
 } from "./lib/otherskill/config";
 import {
   readKey,
+  readProviderCredentials,
   saveKey,
   credentialPath,
   keySource,
+  providerKeySource,
 } from "./lib/otherskill/credentials";
 import {
   createSkill,
@@ -261,7 +263,14 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         ? { scope: scopeValue(values.scope, "global") }
         : {}),
     });
-    if (values.model) config = { ...config, model: freeModel(values.model) };
+    if (values.model)
+      config = {
+        ...config,
+        model: validateModelForProvider(
+          config.provider ?? "openrouter",
+          values.model,
+        ),
+      };
     const dryRun = values["dry-run"] ?? false;
     const overrides: RoutingOverrides = {
       ...(values.model !== undefined ? { model: values.model } : {}),
@@ -559,7 +568,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       return 0;
     }
     const provider = () =>
-      new Decisions(config, { apiKey: readKey(config.home) });
+      new Decisions(config, {
+        credentials: readProviderCredentials(config.home),
+      });
     if (command === "find" || command === "hook" || command === "select") {
       if (!agent && command !== "select")
         throw new Error(
@@ -687,6 +698,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           live = diagnostic(error);
         }
       }
+      const primaryProvider = config.provider ?? "openrouter";
+      const primarySource = providerKeySource(config.home, primaryProvider);
       console.log(
         JSON.stringify(
           {
@@ -695,9 +708,20 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
             inheritedConfigPath: config.inherited?.configPath ?? null,
             inheritedBank: config.inherited?.bankPath ?? null,
             instances: skills.length,
+            provider: primaryProvider,
             model: config.model,
-            credential: readKey(config.home) ? "configured" : "unavailable",
-            credentialSource: keySource(config.home),
+            fallback: config.fallback ?? [],
+            credential:
+              primarySource !== "unavailable" ? "configured" : "unavailable",
+            credentialSource:
+              primaryProvider === "openrouter"
+                ? keySource(config.home)
+                : primarySource,
+            fallbackCredentials: (config.fallback ?? []).map((t) => ({
+              provider: t.provider,
+              model: t.model,
+              source: providerKeySource(config.home, t.provider),
+            })),
             credentialFile: credentialPath(config.home),
             nativeBankExposure: "checked_by_config",
             harnesses: findings,
